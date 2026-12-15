@@ -4,6 +4,40 @@ import Combine
 import CoreAudio
 import Foundation
 
+struct MicrophoneInput: Equatable {
+    let id: AudioDeviceID
+    let name: String
+}
+
+struct MicrophoneAccess {
+    let permission: () -> CapturePermission
+    let requestAccess: (@escaping (Bool) -> Void) -> Void
+    let defaultInput: () -> MicrophoneInput?
+}
+
+struct AudioRouteRecovery {
+    enum Action: Equatable { case ignore, reconnect, stop }
+
+    private var scheduled = false
+    private var lastAttempt: TimeInterval?
+
+    mutating func deviceChanged(at time: TimeInterval) -> Action {
+        guard !scheduled else { return .ignore }
+        if let lastAttempt, time - lastAttempt < 4 { return .stop }
+        scheduled = true
+        return .reconnect
+    }
+
+    mutating func beginReconnect(at time: TimeInterval) {
+        scheduled = false
+        lastAttempt = time
+    }
+
+    mutating func cancelScheduled() {
+        scheduled = false
+    }
+}
+
 final class VocalAudio: ObservableObject {
     enum Source: Equatable {
         case idle
@@ -27,6 +61,7 @@ final class VocalAudio: ObservableObject {
     @Published private(set) var isStarting = false
     @Published private(set) var message: String?
     @Published private(set) var inputDeviceName: String?
+    @Published private(set) var microphoneStatus = CaptureStatus()
     @Published private(set) var isMonitorMuted = false
     @Published private(set) var telemetry = Telemetry()
 
@@ -40,6 +75,11 @@ final class VocalAudio: ObservableObject {
     var conductorLevel: Float { telemetry.conductorLevel }
 
     private var generation = 0
+    private var pendingSource: Source?
+    private var activeMicrophone: MicrophoneInput?
+    private var microphoneFailureMessage: String?
+    private let microphone: MicrophoneAccess
+    private let instantiateEffects: (@escaping (AVAudioUnit?, Error?) -> Void) -> Void
     private let parameters = VocalParameters()
     private var engine: AVAudioEngine?
     private var player: AVAudioPlayerNode?
@@ -47,7 +87,7 @@ final class VocalAudio: ObservableObject {
     private var meterTimer: Timer?
     private var routeObserver: NSObjectProtocol?
     private var routeRecoveryWork: DispatchWorkItem?
-    private var lastRouteRecovery: TimeInterval?
+    private var routeRecovery = AudioRouteRecovery()
     private var monitorLevel: Float = 0.40
     private var requestedMonitorMute = false
     private var speakerGuardActive = false
@@ -59,6 +99,24 @@ final class VocalAudio: ObservableObject {
 
     private static let speakerGuardMessage =
         "Monitoring starts muted on the Mac’s speakers to avoid feedback. Connect headphones or unmute at low volume."
+
+    init(microphone: MicrophoneAccess? = nil,
+         instantiateEffects: ((@escaping (AVAudioUnit?, Error?) -> Void) -> Void)? = nil) {
+        self.microphone = microphone ?? MicrophoneAccess(
+            permission: { CapturePermission(AVCaptureDevice.authorizationStatus(for: .audio)) },
+            requestAccess: { completion in
+                AVCaptureDevice.requestAccess(for: .audio) { granted in
+                    DispatchQueue.main.async { completion(granted) }
+                }
+            },
+            defaultInput: Self.defaultMicrophone
+        )
+        self.instantiateEffects = instantiateEffects ?? { completion in
+            VocalEffectUnit.instantiate { unit, error in
+                DispatchQueue.main.async { completion(unit, error) }
+            }
+        }
+    }
 
     func setMonitorLevel(_ level: Float) {
         monitorLevel = level.isFinite ? min(1, max(0, level)) : 0
@@ -95,36 +153,98 @@ final class VocalAudio: ObservableObject {
 
     func startMic() {
         guard source != .mic, !isStarting else { return }
-        let request = newRequest()
-        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        let request = newRequest(for: .mic)
+        beginMicrophone(request: request, canPrompt: true)
+    }
+
+    func refreshMicrophoneStatus() {
+        guard pendingSource != .mic else { return }
+        if source == .mic {
+            inspectActiveMicrophone()
+            return
+        }
+        let permission = microphone.permission()
+        let nextDevice = Self.captureDevice(microphone.defaultInput())
+        let previous = microphoneStatus
+        let unchanged = permission == previous.permission && nextDevice == previous.device
+        publishMicrophoneStatus(CaptureStatus(permission: permission, device: nextDevice,
+                                             problem: unchanged ? previous.problem : nil))
+        if !unchanged, let microphoneFailureMessage {
+            if message == microphoneFailureMessage { message = nil }
+            self.microphoneFailureMessage = nil
+        }
+    }
+
+    private func beginMicrophone(request: Int, canPrompt: Bool) {
+        let permission = microphone.permission()
+        switch permission {
         case .authorized:
-            open(.mic, request: request)
-        case .notDetermined:
-            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
-                DispatchQueue.main.async {
-                    guard let self, self.generation == request else { return }
-                    if granted {
-                        self.open(.mic, request: request)
-                    } else {
-                        self.fail("Microphone access is off. Enable it in System Settings → Privacy & Security → Microphone.")
-                    }
+            prepareMicrophone(request: request, phase: canPrompt ? .starting : .reconnecting)
+        case .notDetermined where canPrompt:
+            let device = Self.captureDevice(microphone.defaultInput())
+            guard device != .missing else {
+                publishMicrophoneStatus(CaptureStatus(permission: permission, device: device))
+                fail("No microphone is available. Check Sound → Input in System Settings.", problem: .noDevice)
+                return
+            }
+            publishMicrophoneStatus(CaptureStatus(permission: permission, device: device, phase: .requestingPermission))
+            microphone.requestAccess { [weak self] granted in
+                guard let self, self.generation == request, self.pendingSource == .mic else { return }
+                if granted {
+                    self.prepareMicrophone(request: request, phase: .starting)
+                } else {
+                    self.rejectMicrophonePermission(self.microphone.permission())
                 }
             }
-        case .denied, .restricted:
-            fail("Microphone access is off. Enable it in System Settings → Privacy & Security → Microphone.")
-        @unknown default:
-            fail("This Mac could not confirm microphone access.")
+        case .unknown, .notDetermined, .denied, .restricted:
+            rejectMicrophonePermission(permission)
         }
+    }
+
+    private func prepareMicrophone(request: Int, phase: CapturePhase) {
+        let device = microphone.defaultInput()
+        publishMicrophoneStatus(CaptureStatus(permission: .authorized,
+                                             device: Self.captureDevice(device), phase: phase))
+        guard device != nil else {
+            if phase == .reconnecting {
+                fail("The microphone disconnected. Check Sound → Input in System Settings, then retry.", problem: .disconnected)
+            } else {
+                fail("No microphone is available. Check Sound → Input in System Settings.", problem: .noDevice)
+            }
+            return
+        }
+        open(.mic, request: request)
+    }
+
+    private func rejectMicrophonePermission(_ permission: CapturePermission) {
+        let current = (permission == .authorized) ? .denied : permission
+        publishMicrophoneStatus(CaptureStatus(permission: current, device: Self.captureDevice(microphone.defaultInput())))
+        let prompt: String
+        switch current {
+        case .restricted: prompt = "Microphone access is restricted on this Mac."
+        case .denied: prompt = "Microphone access is off. Enable it in System Settings → Privacy & Security → Microphone."
+        case .notDetermined: prompt = "Microphone access was not granted. Try starting the microphone again."
+        default: prompt = "This Mac could not confirm microphone access."
+        }
+        fail(prompt)
+    }
+
+    private static func captureDevice(_ device: MicrophoneInput?) -> CaptureDevice {
+        return device.map { .available($0.name) } ?? .missing
+    }
+
+    private func publishMicrophoneStatus(_ status: CaptureStatus) {
+        if microphoneStatus != status { microphoneStatus = status }
     }
 
     func startDemo() {
         guard source != .demo, !isStarting else { return }
-        open(.demo, request: newRequest())
+        open(.demo, request: newRequest(for: .demo))
     }
 
     func startHand() {
         guard source != .hand, !isStarting else { return }
-        open(.hand, request: newRequest())
+        open(.hand, request: newRequest(for: .hand))
     }
 
     func setHandNote(_ note: Int?) {
@@ -132,45 +252,74 @@ final class VocalAudio: ObservableObject {
     }
 
     func stop() {
+        let wasUsingMic = source == .mic || pendingSource == .mic
         generation += 1
         requestedMonitorMute = false
         parameters.setHandNote(nil)
         closeGraph()
+        pendingSource = nil
         isStarting = false
         message = nil
+        microphoneFailureMessage = nil
+        if wasUsingMic { refreshMicrophoneStatus() }
     }
 
-    private func newRequest(isRecovery: Bool = false) -> Int {
+    private func newRequest(for desired: Source, isRecovery: Bool = false) -> Int {
         generation += 1
         if !isRecovery {
-            lastRouteRecovery = nil
+            routeRecovery = AudioRouteRecovery()
             requestedMonitorMute = false
             parameters.setHandNote(nil)
         }
+        let leavingMic = source == .mic && desired != .mic
         closeGraph()
+        pendingSource = desired
         isStarting = true
         message = nil
+        microphoneFailureMessage = nil
+        if leavingMic {
+            var status = microphoneStatus
+            status.phase = .idle
+            status.problem = nil
+            publishMicrophoneStatus(status)
+        }
         return generation
     }
 
     private func open(_ desired: Source, request: Int) {
-        VocalEffectUnit.instantiate { [weak self] unit, error in
-            DispatchQueue.main.async {
-                guard let self, self.generation == request else { return }
-                guard let unit, unit.auAudioUnit is VocalEffectUnit else {
-                    self.fail(error?.localizedDescription ?? "The vocal effects could not start.")
-                    return
-                }
-                self.connect(desired, unit: unit, request: request)
+        instantiateEffects { [weak self] unit, error in
+            guard let self, self.generation == request, self.pendingSource == desired else { return }
+            guard let unit, unit.auAudioUnit is VocalEffectUnit else {
+                let text = error?.localizedDescription ?? "The vocal effects could not start."
+                self.fail(text, problem: .failed(text))
+                return
             }
+            self.connect(desired, unit: unit, request: request)
         }
     }
 
     private func connect(_ desired: Source, unit: AVAudioUnit, request: Int) {
+        let selectedMic: MicrophoneInput?
+        if desired == .mic {
+            let permission = microphone.permission()
+            guard permission == .authorized else { rejectMicrophonePermission(permission); return }
+            selectedMic = microphone.defaultInput()
+            var status = microphoneStatus
+            status.device = Self.captureDevice(selectedMic)
+            publishMicrophoneStatus(status)
+            guard selectedMic != nil else {
+                fail("No microphone is available. Check Sound → Input in System Settings.", problem: .noDevice)
+                return
+            }
+        } else {
+            selectedMic = nil
+        }
+
         let graph = AVAudioEngine()
         let output = graph.outputNode.outputFormat(forBus: 0)
         guard output.channelCount > 0, output.sampleRate.isFinite, output.sampleRate > 0 else {
-            fail("No audio output is available. Check your Mac’s sound output.")
+            let text = "No audio output is available. Check Sound → Output in System Settings."
+            fail(text, problem: .failed(text))
             return
         }
 
@@ -182,10 +331,10 @@ final class VocalAudio: ObservableObject {
             let microphone = graph.inputNode
             format = microphone.outputFormat(forBus: 0)
             guard format.channelCount > 0, format.sampleRate.isFinite, format.sampleRate >= 8_000 else {
-                fail("No compatible microphone is available. Check your Mac’s sound input.")
+                fail("The selected microphone could not provide audio. Check Sound → Input in System Settings.",
+                     problem: .unavailable)
                 return
             }
-            inputDeviceName = Self.selectedInputDeviceName()
             input = microphone
         case .demo:
             guard let buffer = demoBuffer ?? Self.makeDemo() else {
@@ -228,17 +377,25 @@ final class VocalAudio: ObservableObject {
             graph.prepare()
             try graph.start()
         } catch {
-            fail("Audio could not start: \(error.localizedDescription)")
+            let text = "Audio could not start: \(error.localizedDescription)"
+            fail(text, problem: .failed(text))
             return
         }
 
         engine = graph
         player = demoPlayer
+        activeMicrophone = selectedMic
+        inputDeviceName = selectedMic?.name
         usingInternalSpeakers = desired == .mic && Self.outputUsesInternalSpeakers()
         speakerGuardActive = usingInternalSpeakers
         if speakerGuardActive { message = Self.speakerGuardMessage }
         source = desired
         updateMonitorGain()
+        pendingSource = nil
+        if let selectedMic {
+            publishMicrophoneStatus(CaptureStatus(permission: .authorized, device: .available(selectedMic.name),
+                                                 phase: .running))
+        }
         isStarting = false
 
         if let demoPlayer, let demoBuffer {
@@ -248,7 +405,7 @@ final class VocalAudio: ObservableObject {
 
         let timer = Timer(timeInterval: 1 / Self.telemetryFrequency, repeats: true) { [weak self] _ in
             guard let self else { return }
-            self.refreshSpeakerRouteIfDue()
+            self.refreshMicrophoneRouteIfDue()
             self.refreshTelemetry()
         }
         // Keep metering and speaker protection responsive during slider drags.
@@ -287,11 +444,13 @@ final class VocalAudio: ObservableObject {
         return level >= 0.001 ? level : 0
     }
 
-    private func refreshSpeakerRouteIfDue() {
+    private func refreshMicrophoneRouteIfDue() {
         guard source == .mic else { return }
         outputRoutePollsRemaining -= 1
         guard outputRoutePollsRemaining == 0 else { return }
         outputRoutePollsRemaining = Self.outputRoutePolls
+        inspectActiveMicrophone()
+        guard source == .mic, routeRecoveryWork == nil else { return }
         // A same-rate headphone jack transition may not notify the audio engine.
         let usesSpeakers = Self.outputUsesInternalSpeakers()
         guard usesSpeakers != usingInternalSpeakers else { return }
@@ -303,6 +462,26 @@ final class VocalAudio: ObservableObject {
             message = nil
         }
         updateMonitorGain()
+    }
+
+    private func inspectActiveMicrophone() {
+        guard let engine, source == .mic, let activeMicrophone else { return }
+        let permission = microphone.permission()
+        guard permission == .authorized else {
+            generation += 1
+            rejectMicrophonePermission(permission)
+            return
+        }
+        let device = microphone.defaultInput()
+        if device?.id != activeMicrophone.id {
+            handleRouteChange(engine, source: .mic, request: generation, disconnected: device == nil)
+        } else if let device, device.name != activeMicrophone.name {
+            self.activeMicrophone = device
+            inputDeviceName = device.name
+            var status = microphoneStatus
+            status.device = .available(device.name)
+            publishMicrophoneStatus(status)
+        }
     }
 
     private func updateMonitorGain() {
@@ -320,22 +499,39 @@ final class VocalAudio: ObservableObject {
         parameters.setMonitorGain(level)
     }
 
-    private func handleRouteChange(_ graph: AVAudioEngine, source desired: Source, request: Int) {
+    private func handleRouteChange(_ graph: AVAudioEngine, source desired: Source, request: Int,
+                                   disconnected: Bool = false) {
         guard engine === graph, generation == request, source == desired else { return }
         parameters.setMonitorGain(0)
-        guard routeRecoveryWork == nil else { return }
-        let now = ProcessInfo.processInfo.systemUptime
-        if let lastRouteRecovery, now - lastRouteRecovery < 4 {
-            generation += 1
-            fail("Audio stopped because the device changed repeatedly. Check your sound output, then start Live again.")
+        switch routeRecovery.deviceChanged(at: ProcessInfo.processInfo.systemUptime) {
+        case .ignore:
             return
+        case .stop:
+            generation += 1
+            let target = desired == .mic ? "sound input and output" : "sound output"
+            fail("Audio stopped because the device changed repeatedly. Check your \(target), then start again.",
+                 problem: .recoveryFailed)
+            return
+        case .reconnect:
+            break
         }
-        message = "Reconnecting to the audio device…"
+        if desired == .mic {
+            var status = microphoneStatus
+            status.phase = .reconnecting
+            if disconnected { status.device = .missing }
+            publishMicrophoneStatus(status)
+        }
+        message = desired == .mic ? "Reconnecting the microphone…" : "Reconnecting to the audio device…"
         let work = DispatchWorkItem { [weak self, weak graph] in
             guard let self, let graph, self.engine === graph, self.generation == request else { return }
             self.routeRecoveryWork = nil
-            self.lastRouteRecovery = ProcessInfo.processInfo.systemUptime
-            self.open(desired, request: self.newRequest(isRecovery: true))
+            self.routeRecovery.beginReconnect(at: ProcessInfo.processInfo.systemUptime)
+            let next = self.newRequest(for: desired, isRecovery: true)
+            if desired == .mic {
+                self.beginMicrophone(request: next, canPrompt: false)
+            } else {
+                self.open(desired, request: next)
+            }
         }
         routeRecoveryWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250), execute: work)
@@ -359,9 +555,10 @@ final class VocalAudio: ObservableObject {
         graph.connect(unit, to: graph.mainMixerNode, format: mono)
     }
 
-    static func selectedInputDeviceName() -> String? {
+    private static func defaultMicrophone() -> MicrophoneInput? {
         guard let device = defaultDevice(kAudioHardwarePropertyDefaultInputDevice) else { return nil }
-        return deviceName(device)
+        if audioProperty(device, kAudioDevicePropertyDeviceIsAlive) == 0 { return nil }
+        return MicrophoneInput(id: device, name: deviceName(device) ?? "Default microphone")
     }
 
     static func outputUsesInternalSpeakers() -> Bool {
@@ -417,6 +614,7 @@ final class VocalAudio: ObservableObject {
         parameters.setMonitorGain(0)
         routeRecoveryWork?.cancel()
         routeRecoveryWork = nil
+        routeRecovery.cancelScheduled()
         if let routeObserver {
             NotificationCenter.default.removeObserver(routeObserver)
         }
@@ -434,11 +632,21 @@ final class VocalAudio: ObservableObject {
         parameters.resetLevel()
         publishTelemetry(Telemetry(conductorLevel: parameters.conductor.outputLevel))
         inputDeviceName = nil
+        activeMicrophone = nil
         source = .idle
     }
 
-    private func fail(_ explanation: String) {
+    private func fail(_ explanation: String, problem: CaptureProblem? = nil) {
+        let wasUsingMic = source == .mic || pendingSource == .mic
         closeGraph()
+        pendingSource = nil
+        if wasUsingMic {
+            var status = microphoneStatus
+            status.phase = .idle
+            status.problem = problem
+            publishMicrophoneStatus(status)
+        }
+        microphoneFailureMessage = wasUsingMic ? explanation : nil
         isStarting = false
         message = explanation
     }

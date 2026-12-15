@@ -212,11 +212,21 @@ struct HandFrameCadence {
 }
 
 final class HandCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
-    @Published private(set) var isRunning = false
-    @Published private(set) var isStarting = false
-    @Published private(set) var message: String?
+    @Published private(set) var captureStatus = CaptureStatus()
     @Published private var tracking = Tracking()
 
+    var isRunning: Bool { captureStatus.phase == .running }
+    var isStarting: Bool {
+        switch captureStatus.phase {
+        case .requestingPermission, .starting, .reconnecting: true
+        case .idle, .running: false
+        }
+    }
+    var message: String? {
+        guard captureStatus.problem != nil || captureStatus.permission == .denied ||
+            captureStatus.permission == .restricted else { return nil }
+        return captureStatus.detail(for: .camera)
+    }
     var harmony: Float { tracking.harmony }
     var tremolo: Float { tracking.tremolo }
     var hands: [TrackedHand] { tracking.hands }
@@ -240,16 +250,22 @@ final class HandCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     }
 
     let session = AVCaptureSession()
-    private let captureQueue = DispatchQueue(label: "studio.gesture.capture", qos: .userInitiated)
+    private let backend: HandCameraBackend
+    private let notifications: NotificationCenter
+    private let captureQueue: DispatchQueue
     private let output = AVCaptureVideoDataOutput()
     private let request: VNDetectHumanHandPoseRequest = {
         let request = VNDetectHumanHandPoseRequest()
         request.maximumHandCount = 2
         return request
     }()
-    private var observers: [NSObjectProtocol] = []
+    private var setupObservers: [NSObjectProtocol] = []
+    private var runObservers: [NSObjectProtocol] = []
     private var generation = 0
+    private let requestLock = NSLock()
+    private var requestedRun: Int?
     private var captureGeneration: Int?
+    private var captureDeviceID: String?
     private var motion = HandMotion()
     private var cadence = HandFrameCadence()
     private var failedAnalyses = 0
@@ -258,23 +274,38 @@ final class HandCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     private var pendingFrame: PendingFrame?
     private var deliveryScheduled = false
 
-    override init() {
+    override convenience init() {
+        self.init(backend: .live, notifications: .default)
+        output.setSampleBufferDelegate(self, queue: captureQueue)
+    }
+
+    init(backend: HandCameraBackend, notifications: NotificationCenter,
+         captureQueue: DispatchQueue = DispatchQueue(label: "studio.gesture.capture", qos: .userInitiated)) {
+        self.backend = backend
+        self.notifications = notifications
+        self.captureQueue = captureQueue
         super.init()
         output.alwaysDiscardsLateVideoFrames = true
-        output.setSampleBufferDelegate(self, queue: captureQueue)
-        let center = NotificationCenter.default
-        observers = [
-            center.addObserver(forName: .AVCaptureSessionRuntimeError, object: session, queue: nil) {
-                [weak self] _ in self?.handleCaptureFailure("The camera disconnected. Restart the camera to reconnect.")
+        setupObservers = [
+            notifications.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) {
+                [weak self] _ in self?.refreshSetup()
             },
-            center.addObserver(forName: .AVCaptureSessionWasInterrupted, object: session, queue: nil) {
-                [weak self] _ in self?.handleCaptureFailure("The camera was interrupted. Restart the camera to reconnect.")
+            notifications.addObserver(forName: .AVCaptureDeviceWasConnected, object: nil, queue: .main) {
+                [weak self] event in
+                guard let device = event.object as? AVCaptureDevice, device.hasMediaType(.video) else { return }
+                self?.refreshSetup()
+            },
+            notifications.addObserver(forName: .AVCaptureDeviceWasDisconnected, object: nil, queue: nil) {
+                [weak self] event in
+                guard let device = event.object as? AVCaptureDevice else { return }
+                self?.deviceRemoved(device.uniqueID, wasVideo: device.hasMediaType(.video))
             }
         ]
+        refreshSetup()
     }
 
     deinit {
-        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+        for observer in setupObservers + runObservers { notifications.removeObserver(observer) }
     }
 
     func setConducting(_ enabled: Bool) {
@@ -285,122 +316,189 @@ final class HandCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
         }
     }
 
-    // The UI calls these methods on the main thread. Capture setup, Vision, and shutdown use one queue.
+    // Setup state is main-thread only. Capture, Vision, and teardown share the capture queue.
+    func refreshSetup() {
+        var status = captureStatus
+        status.permission = CapturePermission(backend.authorization())
+        if status.phase == .running && status.permission != .authorized {
+            stop()
+            status = captureStatus
+            status.permission = CapturePermission(backend.authorization())
+        }
+        if status.phase != .running {
+            status.device = availableDevice()
+            if status.problem == .noDevice, case .available = status.device { status.problem = nil }
+        }
+        updateStatus(status)
+    }
+
     func start() {
         guard !isRunning, !isStarting else { return }
         generation += 1
         let run = generation
-        isStarting = true
-        message = nil
-
-        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        let permission = CapturePermission(backend.authorization())
+        let device = availableDevice()
+        updateStatus(CaptureStatus(permission: permission, device: device))
+        switch permission {
         case .authorized:
-            activate(run)
+            beginCapture(run)
         case .notDetermined:
-            AVCaptureDevice.requestAccess(for: .video) { [weak self] allowed in
+            guard device != .missing else {
+                captureStatus.problem = .noDevice
+                return
+            }
+            captureStatus.phase = .requestingPermission
+            backend.requestAccess { [weak self] allowed in
                 DispatchQueue.main.async {
-                    guard let self, self.generation == run else { return }
-                    if allowed { self.activate(run) }
-                    else { self.finishWithPermissionMessage() }
+                    guard let self, self.generation == run, self.captureStatus.phase == .requestingPermission else {
+                        return
+                    }
+                    if allowed {
+                        self.captureStatus.permission = .authorized
+                        self.beginCapture(run)
+                    } else {
+                        let permission = CapturePermission(self.backend.authorization())
+                        self.updateStatus(CaptureStatus(permission: permission == .restricted ? .restricted : .denied,
+                                                        device: self.availableDevice()))
+                    }
                 }
             }
         case .denied, .restricted:
-            finishWithPermissionMessage()
-        @unknown default:
-            isStarting = false
-            message = "Camera access is unavailable."
+            break
+        case .unknown:
+            captureStatus.problem = .unavailable
         }
+    }
+
+    func retry() {
+        guard !isStarting, !isRunning || captureStatus.problem != nil else { return }
+        if isRunning { stop() }
+        start()
     }
 
     func stop() {
         generation += 1
-        isStarting = false
-        isRunning = false
-        message = nil
+        requestLock.withLock { requestedRun = nil }
+        updateStatus(CaptureStatus(permission: captureStatus.permission, device: availableDevice()))
         clearTracking()
         captureQueue.async { [weak self] in self?.stopCapture() }
     }
 
-    private func finishWithPermissionMessage() {
-        isStarting = false
-        message = "Allow camera access in System Settings → Privacy & Security → Camera."
+    private func availableDevice() -> CaptureDevice {
+        backend.defaultDeviceName().map(CaptureDevice.available) ?? .missing
+    }
+
+    private func updateStatus(_ status: CaptureStatus) {
+        if captureStatus != status { captureStatus = status }
     }
 
     private func clearTracking() {
         if tracking != Tracking() { tracking = Tracking() }
     }
 
-    private func activate(_ run: Int) {
+    private func beginCapture(_ run: Int) {
+        let device = availableDevice()
+        guard device != .missing else {
+            updateStatus(CaptureStatus(permission: .authorized, device: device, problem: .noDevice))
+            return
+        }
+        updateStatus(CaptureStatus(permission: .authorized, device: device, phase: .starting))
+        requestLock.withLock { requestedRun = run }
         captureQueue.async { [weak self] in
-            guard let self else { return }
+            guard let self, self.requestLock.withLock({ self.requestedRun == run }) else { return }
+            guard self.backend.authorization() == .authorized else {
+                self.publishFailure(.unavailable, for: run)
+                return
+            }
             self.captureGeneration = run
             self.motion = HandMotion()
             self.cadence = HandFrameCadence()
             self.failedAnalyses = 0
+            self.observeCapture(for: run)
             do {
-                try self.configureSession()
-                self.session.startRunning()
-                guard self.session.isRunning else {
-                    throw CameraError.setup("The camera could not start. It may be in use by another app.")
+                let device = try self.backend.start(self.session, self.output)
+                guard self.requestLock.withLock({ self.requestedRun == run }) else {
+                    self.stopCapture()
+                    return
                 }
+                self.captureDeviceID = device.id
                 DispatchQueue.main.async {
                     guard self.generation == run else { return }
-                    self.isStarting = false
-                    self.isRunning = true
+                    self.updateStatus(CaptureStatus(permission: .authorized, device: .available(device.name), phase: .running))
                 }
             } catch {
                 self.stopCapture()
-                self.publishFailure(error.localizedDescription, for: run)
+                self.publishFailure(Self.captureProblem(for: error), for: run)
             }
         }
     }
 
-    private func configureSession() throws {
-        guard let device = AVCaptureDevice.default(for: .video) else {
-            throw CameraError.setup("No camera is connected.")
-        }
-        let input = try AVCaptureDeviceInput(device: device)
-        session.beginConfiguration()
-        defer { session.commitConfiguration() }
-        for existing in session.inputs { session.removeInput(existing) }
-        if session.outputs.contains(where: { $0 === output }) { session.removeOutput(output) }
-        if session.canSetSessionPreset(.vga640x480) { session.sessionPreset = .vga640x480 }
-        guard session.canAddInput(input) else {
-            throw CameraError.setup("The selected camera is unavailable.")
-        }
-        session.addInput(input)
-        guard session.canAddOutput(output) else {
-            session.removeInput(input)
-            throw CameraError.setup("The camera cannot provide frames for hand tracking.")
-        }
-        session.addOutput(output)
-        if let connection = output.connection(with: .video), connection.isVideoMirroringSupported {
-            connection.automaticallyAdjustsVideoMirroring = false
-            connection.isVideoMirrored = false
-        }
+    private func observeCapture(for run: Int) {
+        runObservers = [
+            notifications.addObserver(forName: .AVCaptureSessionRuntimeError, object: session, queue: nil) {
+                [weak self] event in
+                let problem = Self.captureProblem(for: event.userInfo?[AVCaptureSessionErrorKey] as? Error)
+                self?.handleCaptureFailure(problem, for: run)
+            },
+            notifications.addObserver(forName: .AVCaptureSessionWasInterrupted, object: session, queue: nil) {
+                [weak self] _ in self?.handleCaptureFailure(.interrupted, for: run)
+            },
+            notifications.addObserver(forName: .AVCaptureSessionDidStopRunning, object: session, queue: nil) {
+                [weak self] _ in self?.handleCaptureFailure(.interrupted, for: run)
+            }
+        ]
     }
 
     private func stopCapture() {
+        for observer in runObservers { notifications.removeObserver(observer) }
+        runObservers.removeAll()
+        let wasRequested = captureGeneration != nil
         captureGeneration = nil
-        if session.isRunning { session.stopRunning() }
+        captureDeviceID = nil
+        if wasRequested { backend.stop(session) }
     }
 
-    private func handleCaptureFailure(_ text: String) {
+    private func deviceRemoved(_ id: String, wasVideo: Bool) {
         captureQueue.async { [weak self] in
-            guard let self, let run = self.captureGeneration else { return }
-            self.stopCapture()
-            self.publishFailure(text, for: run)
+            guard let self else { return }
+            if self.captureDeviceID == id, let run = self.captureGeneration {
+                self.stopCapture()
+                self.publishFailure(.disconnected, for: run)
+            } else if wasVideo {
+                DispatchQueue.main.async { [weak self] in self?.refreshSetup() }
+            }
         }
     }
 
-    private func publishFailure(_ text: String, for run: Int) {
+    private func handleCaptureFailure(_ problem: CaptureProblem, for run: Int) {
+        captureQueue.async { [weak self] in
+            guard let self, self.captureGeneration == run else { return }
+            self.stopCapture()
+            self.publishFailure(problem, for: run)
+        }
+    }
+
+    private func publishFailure(_ problem: CaptureProblem, for run: Int) {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.generation == run else { return }
-            self.isRunning = false
-            self.isStarting = false
+            self.requestLock.withLock { self.requestedRun = nil }
+            let permission = CapturePermission(self.backend.authorization())
+            self.updateStatus(CaptureStatus(permission: permission, device: self.availableDevice(), problem: problem))
             self.clearTracking()
-            self.message = text
         }
+    }
+
+    private static func captureProblem(for error: Error?) -> CaptureProblem {
+        if let failure = error as? HandCameraBackend.Failure { return failure.problem }
+        let native = error as NSError?
+        if native?.domain == AVFoundationErrorDomain {
+            switch native?.code {
+            case AVError.Code.deviceWasDisconnected.rawValue, AVError.Code.deviceNotConnected.rawValue: return .disconnected
+            case AVError.Code.deviceInUseByAnotherApplication.rawValue: return .unavailable
+            default: break
+            }
+        }
+        return error.map { .failed($0.localizedDescription) } ?? .interrupted
     }
 
     func captureOutput(
@@ -462,19 +560,61 @@ final class HandCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
 
         guard let latest, latest.run == generation, isRunning else { return }
         if tracking != latest.tracking { tracking = latest.tracking }
-        let status = latest.trackingUnavailable
-            ? "Hand tracking is unavailable. Switch to manual controls or restart the camera."
-            : nil
-        if message != status { message = status }
+        let problem: CaptureProblem? = latest.trackingUnavailable ? .trackingUnavailable : nil
+        if captureStatus.problem != problem { captureStatus.problem = problem }
     }
 }
 
-private enum CameraError: LocalizedError {
-    case setup(String)
+struct HandCameraBackend {
+    struct Device {
+        let id: String
+        let name: String
+    }
 
-    var errorDescription: String? {
-        switch self {
-        case .setup(let text): text
+    struct Failure: Error {
+        let problem: CaptureProblem
+    }
+
+    let authorization: () -> AVAuthorizationStatus
+    let requestAccess: (@escaping (Bool) -> Void) -> Void
+    let defaultDeviceName: () -> String?
+    let start: (AVCaptureSession, AVCaptureVideoDataOutput) throws -> Device
+    let stop: (AVCaptureSession) -> Void
+
+    static let live = HandCameraBackend(
+        authorization: { AVCaptureDevice.authorizationStatus(for: .video) },
+        requestAccess: { AVCaptureDevice.requestAccess(for: .video, completionHandler: $0) },
+        defaultDeviceName: { AVCaptureDevice.default(for: .video)?.localizedName },
+        start: startSession,
+        stop: { $0.stopRunning() }
+    )
+
+    private static func startSession(_ session: AVCaptureSession, _ output: AVCaptureVideoDataOutput) throws -> Device {
+        guard let device = AVCaptureDevice.default(for: .video) else { throw Failure(problem: .noDevice) }
+        let input = try AVCaptureDeviceInput(device: device)
+        try configure(session, output: output, input: input)
+        session.startRunning()
+        guard session.isRunning else { throw Failure(problem: .unavailable) }
+        return Device(id: device.uniqueID, name: device.localizedName)
+    }
+
+    private static func configure(_ session: AVCaptureSession, output: AVCaptureVideoDataOutput,
+                                  input: AVCaptureDeviceInput) throws {
+        session.beginConfiguration()
+        defer { session.commitConfiguration() }
+        for existing in session.inputs { session.removeInput(existing) }
+        if session.outputs.contains(where: { $0 === output }) { session.removeOutput(output) }
+        if session.canSetSessionPreset(.vga640x480) { session.sessionPreset = .vga640x480 }
+        guard session.canAddInput(input) else { throw Failure(problem: .unavailable) }
+        session.addInput(input)
+        guard session.canAddOutput(output) else {
+            session.removeInput(input)
+            throw Failure(problem: .failed("This camera could not supply video frames."))
+        }
+        session.addOutput(output)
+        if let connection = output.connection(with: .video), connection.isVideoMirroringSupported {
+            connection.automaticallyAdjustsVideoMirroring = false
+            connection.isVideoMirrored = false
         }
     }
 }

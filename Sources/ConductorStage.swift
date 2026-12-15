@@ -118,8 +118,9 @@ struct ConductorStage: View {
                     .font(.system(size: 12))
                     .foregroundStyle(muted)
             }
-            if performanceActive && !camera.isStarting && handLeadNotes == nil {
-                Button("Turn on camera", action: openCamera)
+            if !camera.isStarting && (camera.captureStatus.needsAttention || (performanceActive && handLeadNotes == nil)) {
+                Button(camera.captureStatus.blocksStart ? "Camera setup" :
+                        (camera.captureStatus.problem == nil ? "Turn on camera" : "Retry camera"), action: openCamera)
                     .buttonStyle(StudioButton(small: true))
                     .accessibilityIdentifier("conductor.camera.start")
             }
@@ -148,8 +149,13 @@ struct ConductorStage: View {
             .background(stageBackground.opacity(0.90), in: RoundedRectangle(cornerRadius: 4))
             .accessibilityIdentifier("conductor.camera.status")
             Spacer()
-            if camera.isRunning {
-                Button("Camera off", action: closeCamera)
+            if camera.isRunning && camera.captureStatus.problem == .trackingUnavailable {
+                Button("Retry camera", action: openCamera)
+                    .buttonStyle(StudioButton(small: true))
+                    .accessibilityIdentifier("conductor.camera.retry")
+            }
+            if camera.isRunning || camera.isStarting {
+                Button(camera.isStarting ? "Cancel camera start" : "Camera off", action: closeCamera)
                     .buttonStyle(StudioButton(small: true))
                     .accessibilityIdentifier("conductor.camera.stop")
             }
@@ -158,7 +164,7 @@ struct ConductorStage: View {
     }
 
     private var cameraStatus: String {
-        if camera.isStarting { return "Starting camera" }
+        if camera.isStarting || camera.captureStatus.needsAttention { return camera.captureStatus.title(for: .camera) }
         if camera.isRunning { return handPosition == nil ? "Show one hand" : "Hand tracked" }
         return "Camera off"
     }

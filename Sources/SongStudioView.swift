@@ -6,6 +6,7 @@ struct SongStudioView: View {
     var openDemo: (() -> Void)? = nil
     var closeDemo: (() -> Void)? = nil
     @State private var dropTarget = false
+    @State private var showsCameraSetup = false
     @StateObject private var camera = HandCamera()
 
     private var hasHarmonyHand: Bool {
@@ -61,12 +62,13 @@ struct SongStudioView: View {
             workspace.load(file)
             return true
         } isTargeted: { dropTarget = $0 }
+        .sheet(isPresented: $showsCameraSetup) { SongCameraSetup(camera: camera) }
         .onChange(of: camera.harmony) { _, _ in applyHandMix() }
         .onChange(of: camera.tremolo) { _, _ in applyHandMix() }
         .onChange(of: hasHarmonyHand) { _, _ in applyHandMix() }
         .onChange(of: camera.isRunning) { _, _ in applyHandMix() }
-        .onChange(of: workspace.result != nil) { _, hasSong in
-            if !hasSong { stopHandTracking() }
+        .onChange(of: workspace.result != nil, initial: true) { _, hasSong in
+            if hasSong { camera.refreshSetup() } else { stopHandTracking() }
         }
         .onDisappear(perform: stopHandTracking)
     }
@@ -278,9 +280,9 @@ struct SongStudioView: View {
                 Text("Hand control")
                     .font(.system(size: 13, weight: .semibold))
                 if camera.isStarting {
-                    ProgressView().controlSize(.small)
+                    ProgressView(camera.captureStatus.title(for: .camera)).controlSize(.small)
                 } else if camera.isRunning {
-                    Text("Open left for harmony. Pinch right for tremolo.")
+                    Text(camera.message ?? "Open left for harmony. Pinch right for tremolo.")
                         .font(.system(size: 10))
                         .foregroundStyle(muted)
                         .fixedSize(horizontal: false, vertical: true)
@@ -292,14 +294,12 @@ struct SongStudioView: View {
                         .foregroundStyle(muted)
                         .lineLimit(4)
                 }
-                Button {
-                    camera.isRunning ? camera.stop() : camera.start()
-                } label: {
-                    Label(camera.isRunning ? "Turn off camera" : "Turn on camera",
+                Button(action: toggleSongCamera) {
+                    Label(songCameraAction,
                           systemImage: camera.isRunning ? "video.slash" : "video")
                 }
                 .buttonStyle(StudioButton(small: true))
-                .disabled(camera.isStarting)
+                .accessibilityIdentifier("studio.songs.camera")
             }
             .frame(minWidth: 106, maxWidth: .infinity, alignment: .leading)
         }
@@ -328,6 +328,21 @@ struct SongStudioView: View {
     private func applyHandMix() {
         workspace.updateHands(harmony: hasHarmonyHand ? Double(camera.harmony) : nil,
                               tremolo: camera.isRunning ? Double(camera.tremolo) : 0)
+    }
+
+    private var songCameraAction: String {
+        if camera.isStarting { return "Cancel camera start" }
+        if camera.captureStatus.needsAttention { return "Camera setup" }
+        return camera.isRunning ? "Turn off camera" : "Turn on camera"
+    }
+
+    private func toggleSongCamera() {
+        if camera.isStarting { camera.stop() }
+        else if camera.captureStatus.needsAttention {
+            camera.refreshSetup()
+            showsCameraSetup = true
+        } else if camera.isRunning { camera.stop() }
+        else { camera.start() }
     }
 
     private func stopHandTracking() {

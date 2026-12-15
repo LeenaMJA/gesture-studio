@@ -15,6 +15,8 @@ open 'build/Gesture Studio.app'
 
 The build also produces `build/Gesture Studio.zip`. Camera access is used for hand tracking. Voice mode uses the microphone and starts monitoring muted on built-in speakers.
 
+In Live, **Device setup** shows the camera and microphone permissions and the devices macOS has selected. Use **Open Privacy Settings** when permission is denied. After changing access or reconnecting a device, return to Gesture Studio and use **Recheck**, then start or retry the affected device. In Songs, the camera setup is available from the hand controls when the camera needs attention. Both setup views work without starting capture.
+
 ## Test
 
 ```sh

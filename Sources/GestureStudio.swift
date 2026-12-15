@@ -135,6 +135,7 @@ struct StudioView: View {
     @State private var tempo = 86.0
     @State private var pendingPerformanceCamera = false
     @State private var showsPerformanceSettings = false
+    @State private var showsCaptureSetup = false
 
     private enum Mode: String, CaseIterable {
         case conduct = "Conduct"
@@ -217,7 +218,14 @@ struct StudioView: View {
 
     private var livePerformanceActive: Bool {
         if handLeadSelected { return audio.source == .hand && (camera.isRunning || camera.isStarting) }
-        return audio.source == .mic
+        return audio.source == .mic || audio.microphoneStatus.phase == .reconnecting
+    }
+
+    private var microphoneIsStarting: Bool {
+        switch audio.microphoneStatus.phase {
+        case .requestingPermission, .starting, .reconnecting: true
+        case .idle, .running: false
+        }
     }
 
     private var activeChord: SongChord? {
@@ -258,6 +266,14 @@ struct StudioView: View {
         .frame(minWidth: 910, minHeight: 660)
         .foregroundStyle(paper)
         .background(liveCanvas.ignoresSafeArea())
+        .sheet(isPresented: $showsCaptureSetup) {
+            LiveCaptureSetup(camera: camera, audio: audio, cameraAction: performCameraSetupAction,
+                             microphoneAction: performMicrophoneSetupAction, refresh: refreshCaptureSetup)
+        }
+        .onAppear(perform: audio.refreshMicrophoneStatus)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            audio.refreshMicrophoneStatus()
+        }
         .onChange(of: harmony, initial: true) { _, _ in updateEffects() }
         .onChange(of: tremolo) { _, _ in updateEffects() }
         .onChange(of: rate) { _, _ in updateEffects() }
@@ -288,14 +304,17 @@ struct StudioView: View {
                 if audio.source == .hand { finishPreviewAfterNote() } else { clearHandLead() }
             }
         }
+        .onChange(of: audio.source) { _, source in
+            if source == .mic && handLeadSelected {
+                clearHandLead()
+                leadInput = .voice
+            }
+        }
         .onChange(of: camera.isRunning) { _, running in
             if !running {
                 conductingHand.clearTracking()
                 if audio.source == .hand || audio.isStarting { clearHandLead() }
             }
-        }
-        .onChange(of: camera.message) { _, message in
-            if message != nil && !camera.isRunning && mode == .hands { mode = .manual }
         }
         .onDisappear {
             pendingPerformanceCamera = false
@@ -319,6 +338,12 @@ struct StudioView: View {
             Spacer()
             StudioModePicker(tab: $tab)
             Spacer()
+            Button(action: presentCaptureSetup) {
+                Label("Device setup", systemImage: captureSetupNeedsAttention ? "exclamationmark.circle" : "gearshape")
+            }
+            .buttonStyle(StudioButton(small: true))
+            .accessibilityHint("Check camera and microphone permission and device status")
+            .accessibilityIdentifier("studio.live.deviceSetup")
             if mode == .conduct {
                 Button(action: toggleDemo) {
                     Label(audio.source == .demo ? "Stop demo" : "Demo",
@@ -343,15 +368,22 @@ struct StudioView: View {
                         .accessibilityLabel("Starting audio")
                 }
                 Button {
-                    if audio.source == .mic { audio.stop() } else { startMicrophone() }
+                    if microphoneIsStarting || audio.source == .mic { stopMicrophone() }
+                    else if audio.microphoneStatus.blocksStart { presentCaptureSetup() }
+                    else { startMicrophone() }
                 } label: {
-                    Label(audio.source == .mic ? "Stop microphone" : "Start microphone",
-                          systemImage: audio.source == .mic ? "stop.fill" : "mic")
+                    Label(microphoneIsStarting ? "Cancel microphone setup" :
+                            (audio.source == .mic ? "Stop microphone" : "Start microphone"),
+                          systemImage: microphoneIsStarting || audio.source == .mic ? "stop.fill" : "mic")
                 }
-                .buttonStyle(StudioButton(primary: audio.source != .mic))
-                .disabled(audio.isStarting)
+                .buttonStyle(StudioButton(primary: audio.source != .mic && !microphoneIsStarting))
+                .disabled(audio.isStarting && !microphoneIsStarting)
             }
         }
+    }
+
+    private var captureSetupNeedsAttention: Bool {
+        camera.captureStatus.needsAttention || (!handLeadSelected && audio.microphoneStatus.needsAttention)
     }
 
     private var modeBar: some View {
@@ -488,14 +520,22 @@ struct StudioView: View {
                         .accessibilityLabel("Starting camera")
                 }
                 if camera.isRunning {
-                    Text("\(camera.hands.count) \(camera.hands.count == 1 ? "hand" : "hands") tracked")
+                    Text(camera.captureStatus.problem == .trackingUnavailable ? "Tracking unavailable" :
+                            "\(camera.hands.count) \(camera.hands.count == 1 ? "hand" : "hands") tracked")
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
                         .foregroundStyle(muted)
+                    if camera.captureStatus.problem == .trackingUnavailable {
+                        Button("Retry camera", action: openPerformanceCamera)
+                            .buttonStyle(StudioButton(small: true))
+                    }
                     Button("Turn off") {
                         mode = .manual
                         camera.stop()
                     }
                         .buttonStyle(StudioButton(primary: false, small: true))
+                } else if camera.isStarting {
+                    Button("Cancel camera start", action: closePerformanceCamera)
+                        .buttonStyle(StudioButton(small: true))
                 }
             }
             .frame(height: 23)
@@ -581,7 +621,8 @@ struct StudioView: View {
                 .font(.system(size: 19, weight: .medium))
                 .foregroundStyle(liveLime)
                 .accessibilityHidden(true)
-            Text(camera.isStarting ? "Starting camera…" : "Camera off")
+            Text(camera.isStarting || camera.captureStatus.needsAttention
+                 ? camera.captureStatus.title(for: .camera) : "Camera off")
                 .font(.system(size: 17, weight: .semibold))
             Text(camera.message ?? "Live harmony works in Manual. Turn on the camera for hand gestures.")
                 .font(.system(size: 12))
@@ -589,14 +630,16 @@ struct StudioView: View {
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 330)
                 .fixedSize(horizontal: false, vertical: true)
-            Button {
-                selectMode(.hands)
-            } label: {
-                Label("Turn on camera", systemImage: "video")
+            if !camera.isStarting {
+                Button {
+                    if mode != .hands { selectMode(.hands) }
+                    else { openPerformanceCamera() }
+                } label: {
+                    Label(camera.captureStatus.blocksStart ? "Camera setup" : "Turn on camera", systemImage: "video")
+                }
+                .buttonStyle(StudioButton(primary: true, small: true))
+                .padding(.top, 2)
             }
-            .buttonStyle(StudioButton(primary: true, small: true))
-            .disabled(camera.isStarting)
-            .padding(.top, 2)
         }
         .padding(.horizontal, 24)
     }
@@ -952,7 +995,7 @@ struct StudioView: View {
         } else {
             conductingHand.clearTracking()
         }
-        if selected == .hands && !camera.isRunning { camera.start() }
+        if selected == .hands && !camera.isRunning { openPerformanceCamera() }
     }
 
     private func selectLeadInput(_ selected: LeadInput) {
@@ -975,11 +1018,18 @@ struct StudioView: View {
         audio.startMic()
     }
 
+    private func stopMicrophone() {
+        pendingPerformanceCamera = false
+        audio.stop()
+    }
+
     private func togglePerformance() {
         if livePerformanceActive || pendingPerformanceCamera {
             pendingPerformanceCamera = false
             closePerformanceCamera()
             audio.stop()
+        } else if (handLeadSelected ? camera.captureStatus : audio.microphoneStatus).blocksStart {
+            presentCaptureSetup()
         } else if handLeadSelected && audio.source == .hand {
             openPerformanceCamera()
         } else {
@@ -1018,8 +1068,17 @@ struct StudioView: View {
     }
 
     private func openPerformanceCamera() {
+        let status = camera.captureStatus
+        if status.blocksStart {
+            presentCaptureSetup()
+            return
+        }
+        activateCamera(retry: status.action(for: .camera) == .retry)
+    }
+
+    private func activateCamera(retry: Bool) {
         if previewNote != nil { clearHandLead() }
-        camera.start()
+        if retry { camera.retry() } else { camera.start() }
         if camera.isRunning && audio.source == .hand {
             updateHandMelody(conductingHand.position)
             sendHandNote()
@@ -1029,6 +1088,36 @@ struct StudioView: View {
     private func closePerformanceCamera() {
         clearHandLead()
         camera.stop()
+    }
+
+    private func refreshCaptureSetup() {
+        camera.refreshSetup()
+        audio.refreshMicrophoneStatus()
+    }
+
+    private func presentCaptureSetup() {
+        refreshCaptureSetup()
+        showsCaptureSetup = true
+    }
+
+    private func performCameraSetupAction(_ action: CaptureAction) {
+        switch action {
+        case .enable, .start: activateCamera(retry: false)
+        case .retry: activateCamera(retry: true)
+        case .cancel, .stop: closePerformanceCamera()
+        case .recheck: camera.refreshSetup()
+        case .privacySettings: openCapturePrivacySettings(for: .camera)
+        }
+    }
+
+    private func performMicrophoneSetupAction(_ action: CaptureAction) {
+        switch action {
+        case .enable, .start, .retry:
+            startMicrophone()
+        case .cancel, .stop: stopMicrophone()
+        case .recheck: audio.refreshMicrophoneStatus()
+        case .privacySettings: openCapturePrivacySettings(for: .microphone)
+        }
     }
 
     private func updateHandMelody(_ position: CGPoint?) {
