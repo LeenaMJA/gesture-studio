@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDisplayName</key>
+    <string>Gesture Studio</string>
+    <key>CFBundleExecutable</key>
+    <string>GestureStudio</string>
+    <key>CFBundleIconFile</key>
+    <string>GestureStudio</string>
+    <key>CFBundleIdentifier</key>
+    <string>studio.gesture.vocal</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Gesture Studio</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>2.9</string>
+    <key>CFBundleVersion</key>
+    <string>12</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.music</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.0</string>
+    <key>NSCameraUsageDescription</key>
+    <string>Gesture Studio uses the camera to see your hand gestures and show your hand landmarks.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Gesture Studio uses the microphone to apply harmony and tremolo to your voice live.</string>
+</dict>
+</plist>
